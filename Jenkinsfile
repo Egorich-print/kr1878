@@ -141,9 +141,21 @@ pipeline {
                     env.REPO_GATE = gates.find { fileExists(it) } ?: ''
 
                     // Свой release-workflow — тогда релиз создаёт он, а не Jenkins.
-                    env.REPO_HAS_RELEASE = fileExists('.github/workflows/release.yml') ||
-                                          fileExists('.github/workflows/release.yaml') ||
-                                          fileExists('.github/workflows/ide-release.yml')
+                    //
+                    // Значение — строка 'yes'/'no', а НЕ булево: env хранит
+                    // строки, и строка "false" в Groovy истинна (непустая).
+                    // С булевым env.REPO_HAS_RELEASE = false условие
+                    // "env.REPO_HAS_RELEASE ? ... : ..." всегда срабатывало в
+                    // первую сторону — и Jenkins не публиковал релиз НИ ОДНОГО
+                    // репозитория, объявляя, что релиз создаёт сам репозиторий.
+                    env.REPO_HAS_RELEASE = (fileExists('.github/workflows/release.yml') ||
+                                            fileExists('.github/workflows/release.yaml') ||
+                                            fileExists('.github/workflows/ide-release.yml')) ? 'yes' : 'no'
+
+                    // Свой релизный скрипт репозитория — приоритет над базовым
+                    // набором ассетов, по той же логике, что и гейт-скрипт:
+                    // имена и состав ассетов задаёт репозиторий, а не Jenkins.
+                    env.REPO_RELEASE_HOOK = ['scripts/release.sh'].find { fileExists(it) } ?: ''
 
                     def ref = env.TAG_NAME ?: env.BRANCH_NAME ?: '-'
                     currentBuild.displayName = "#${env.BUILD_NUMBER} ${env.PROJECT_TYPE} ${ref}"
@@ -151,7 +163,8 @@ pipeline {
                     echo "Тип проекта: ${env.PROJECT_TYPE}"
                     echo "Репозиторий: ${env.GH_REPO ?: 'не определён'}"
                     echo "Гейт-скрипт репозитория: ${env.REPO_GATE ?: 'нет — базовый набор'}"
-                    echo "Свой release-workflow: ${env.REPO_HAS_RELEASE ? 'есть — релиз создаёт он' : 'нет'}"
+                    echo "Релизный скрипт репозитория: ${env.REPO_RELEASE_HOOK ?: 'нет — базовый набор'}"
+                    echo "Свой release-workflow: ${env.REPO_HAS_RELEASE == 'yes' ? 'есть — релиз создаёт он' : 'нет'}"
                 }
                 sh '''
                     set -e
@@ -290,8 +303,12 @@ pipeline {
                 }
             }
             steps {
+                // Всё в одном script-блоке — иначе `return` из script-блока
+                // выполняет только сам блок, а следующие шаги stage всё равно
+                // исполнились бы. Прежняя версия объявляла «релиз создаёт он»
+                // и тут же создавала релиз сама: дубль.
                 script {
-                    if (env.REPO_HAS_RELEASE) {
+                    if (env.REPO_HAS_RELEASE == 'yes') {
                         echo 'В репозитории есть свой release-workflow — релиз создаёт он, Jenkins не дублирует.'
                         return
                     }
@@ -300,30 +317,45 @@ pipeline {
                     }
                     def tag = env.TAG_NAME ?: env.GIT_TAG
                     echo "Публикация релиза ${tag} для ${env.GH_REPO}"
-                }
-                sh '''
-                    set -e
-                    mkdir -p dist
-                    if [ -d /srv/jenkins/archive/"${JOB_NAME}" ]; then
-                      cp -a /srv/jenkins/archive/"${JOB_NAME}"/. dist/ 2>/dev/null || true
-                    fi
-                    ( cd dist && sha256sum * > SHA256SUMS ) 2>/dev/null || true
-                    ls -la dist
-                '''
-                script {
-                    def token = withCredentials([string(credentialsId: 'github-token', variable: 'GH_TOKEN')]) {
-                        return sh(script: 'echo "$GH_TOKEN"', returnStdout: true).trim()
+
+                    if (env.REPO_RELEASE_HOOK) {
+                        // Свой релизный скрипт репозитория: он сам собирает,
+                        // упаковывает и публикует ассеты — состав и имена
+                        // ассетов задаёт репозиторий.
+                        echo "Релизный скрипт репозитория: ${env.REPO_RELEASE_HOOK}"
+                        withCredentials([string(credentialsId: 'github-token', variable: 'GH_TOKEN')]) {
+                            sh """
+                                set -e
+                                chmod +x './${env.REPO_RELEASE_HOOK}' 2>/dev/null || true
+                                flock --close "${LOCK_FILE}" './${env.REPO_RELEASE_HOOK}' '${env.TAG_NAME}'
+                            """
+                        }
+                        return
                     }
+
+                    sh '''
+                        set -e
+                        mkdir -p dist
+                        if [ -d /srv/jenkins/archive/"${JOB_NAME}" ]; then
+                          cp -a /srv/jenkins/archive/"${JOB_NAME}"/. dist/ 2>/dev/null || true
+                        fi
+                        ( cd dist && sha256sum * > SHA256SUMS ) 2>/dev/null || true
+                        ls -la dist
+                    '''
                     def hasAssets = sh(script: 'ls dist 2>/dev/null | wc -l', returnStdout: true).trim().toInteger() > 0
                     if (!hasAssets) {
                         echo 'Артефактов нет — релиз без вложений создавать не буду'
                         return
                     }
-                    sh """
-                        set -e
-                        export GH_TOKEN='${token}'
-                        gh release create '${env.TAG_NAME}' dist/* --verify-tag --generate-notes --repo '${env.GH_REPO}'
-                    """
+                    // Токен — в переменной окружения шага, а не в тексте
+                    // команды: withCredentials подставляет его и маскирует в
+                    // выводе.
+                    withCredentials([string(credentialsId: 'github-token', variable: 'GH_TOKEN')]) {
+                        sh """
+                            set -e
+                            gh release create '${env.TAG_NAME}' dist/* --verify-tag --generate-notes --repo '${env.GH_REPO}'
+                        """
+                    }
                 }
             }
         }
